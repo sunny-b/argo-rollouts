@@ -9,6 +9,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -65,8 +66,8 @@ func buildMetric() v1alpha1.Metric {
 				ConfigurationAccountName: "intuit-kayenta",
 				StorageAccountName:       "intuit-kayenta",
 				Threshold: v1alpha1.KayentaThreshold{
-					Pass:     90,
-					Marginal: 75,
+					Pass:     intstr.FromInt(90),
+					Marginal: intstr.FromInt(75),
 				},
 				Scopes: []v1alpha1.KayentaScope{
 					{
@@ -651,6 +652,77 @@ func TestResumeInconclusive(t *testing.T) {
 
 }
 
+func TestResumeStringThresholds(t *testing.T) {
+	tests := []struct {
+		score string
+		phase v1alpha1.AnalysisPhase
+	}{
+		{score: "95.0", phase: v1alpha1.AnalysisPhaseSuccessful},
+		{score: "80.0", phase: v1alpha1.AnalysisPhaseInconclusive},
+		{score: "60.0", phase: v1alpha1.AnalysisPhaseFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.score, func(t *testing.T) {
+			c := NewTestClient(func(req *http.Request) *http.Response {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(bytes.NewBufferString(`{"complete": true, "result": {"judgeResult": {"score": {"score": ` + tt.score + `}}}}`)),
+					Header:     make(http.Header),
+				}
+			})
+			p := NewKayentaProvider(log.Entry{}, c)
+			metric := buildMetric()
+			metric.Provider.Kayenta.Threshold = v1alpha1.KayentaThreshold{
+				Pass:     intstr.FromString("90"),
+				Marginal: intstr.FromString("75"),
+			}
+			measurement := v1alpha1.Measurement{
+				Metadata: map[string]string{"canaryExecutionId": "01DS50WVHAWSTAQACJKB1VKDQB"},
+			}
+
+			measurement = p.Resume(newAnalysisRun(), metric, measurement)
+
+			assert.Equal(t, tt.phase, measurement.Phase)
+		})
+	}
+}
+
+func TestResumeNonIntegerThreshold(t *testing.T) {
+	c := NewTestClient(func(req *http.Request) *http.Response {
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewBufferString(`{"complete": true, "result": {"judgeResult": {"score": {"score": 95.0}}}}`)),
+			Header:     make(http.Header),
+		}
+	})
+	p := NewKayentaProvider(log.Entry{}, c)
+	metric := buildMetric()
+	metric.Provider.Kayenta.Threshold.Pass = intstr.FromString("ninety")
+	measurement := v1alpha1.Measurement{
+		Metadata: map[string]string{"canaryExecutionId": "01DS50WVHAWSTAQACJKB1VKDQB"},
+	}
+
+	measurement = p.Resume(newAnalysisRun(), metric, measurement)
+
+	assert.Equal(t, v1alpha1.AnalysisPhaseError, measurement.Phase)
+	assert.Equal(t, "kayenta threshold pass must be an integer", measurement.Message)
+}
+
+func TestRunNonIntegerThreshold(t *testing.T) {
+	c := NewTestClient(func(req *http.Request) *http.Response {
+		t.Fatalf("unexpected request to %s", req.URL)
+		return nil
+	})
+	p := NewKayentaProvider(log.Entry{}, c)
+	metric := buildMetric()
+	metric.Provider.Kayenta.Threshold.Marginal = intstr.FromString("seventy-five")
+
+	measurement := p.Run(newAnalysisRun(), metric)
+
+	assert.Equal(t, v1alpha1.AnalysisPhaseError, measurement.Phase)
+	assert.Equal(t, "kayenta threshold marginal must be an integer", measurement.Message)
+}
+
 func TestResumeIncompleteStatus(t *testing.T) {
 	e := log.Entry{}
 	c := NewTestClient(func(req *http.Request) *http.Response {
@@ -878,4 +950,52 @@ func NewTestClient(fn RoundTripFunc) http.Client {
 	return http.Client{
 		Transport: fn,
 	}
+}
+
+// TestRunLooksUpCanaryConfigWithConfigurationAccount guards against the lookup
+// being issued with the storage account: the two accounts differ here, so the
+// test fails if the wrong one is put in the query string.
+func TestRunLooksUpCanaryConfigWithConfigurationAccount(t *testing.T) {
+	e := log.NewEntry(log.New())
+	metric := buildMetric()
+	metric.Provider.Kayenta.ConfigurationAccountName = "config-account"
+	metric.Provider.Kayenta.StorageAccountName = "storage-account"
+
+	expectedLookupURL := "https://kayenta.example.oom/canaryConfig?application=guestbook&configurationAccountName=config-account"
+	expectedJobURL := "https://kayenta.example.oom/canary/bf9795c0-170f-403e-bb7f-fef3f9a44d42?application=guestbook&metricsAccountName=wavefront-prod&configurationAccountName=config-account&storageAccountName=storage-account"
+
+	var requestedURLs []string
+	c := NewTestClient(func(req *http.Request) *http.Response {
+		requestedURLs = append(requestedURLs, req.URL.String())
+		if req.URL.Path == "/canaryConfig" {
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewBufferString(configIdLookupResponse)),
+				Header:     make(http.Header),
+			}
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewBufferString(`{"canaryExecutionId": "01DS50WVHAWSTAQACJKB1VKDQB"}`)),
+			Header:     make(http.Header),
+		}
+	})
+
+	p := NewKayentaProvider(*e, c)
+	stableHash := "xxxx"
+	canaryHash := "yyyy"
+	startTime := "2019-03-29T01:08:34Z"
+	endTime := "2019-03-29T01:38:34Z"
+	run := newAnalysisRun()
+	run.Spec.Args = []v1alpha1.Argument{
+		{Name: "start-time", Value: &startTime},
+		{Name: "end-time", Value: &endTime},
+		{Name: "stable-hash", Value: &stableHash},
+		{Name: "canary-hash", Value: &canaryHash},
+	}
+
+	measurement := p.Run(run, metric)
+
+	assert.Equal(t, v1alpha1.AnalysisPhaseRunning, measurement.Phase)
+	assert.Equal(t, []string{expectedLookupURL, expectedJobURL}, requestedURLs)
 }
